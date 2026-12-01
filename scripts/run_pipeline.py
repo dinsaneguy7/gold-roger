@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -15,6 +17,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import joblib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +35,67 @@ AUDIT_COLUMNS = [
     "+Charges", "Predicted", "Actual Fix", "Error", "Odds (Fav/Unfav)",
     "Cause / Outcome",
 ]
+CHECKPOINT_FILENAME = "06_persistent_brain_checkpoint.pkl"
+
+
+def checkpoint_hmac_key():
+    key = os.environ.get("CHECKPOINT_HMAC_KEY")
+    if not key or len(key.encode("utf-8")) < 32:
+        raise RuntimeError(
+            "CHECKPOINT_HMAC_KEY must be configured as a GitHub Actions secret "
+            "with at least 32 characters before running the predictor."
+        )
+    return key.encode("utf-8")
+
+
+def checkpoint_signature_path(checkpoint_path):
+    return Path(f"{os.fspath(checkpoint_path)}.hmac")
+
+
+def checkpoint_digest(checkpoint_path, key):
+    digest = hmac.new(key, digestmod=hashlib.sha256)
+    with open(checkpoint_path, "rb") as checkpoint:
+        for chunk in iter(lambda: checkpoint.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sign_checkpoint(checkpoint_path, key):
+    checkpoint_path = Path(checkpoint_path)
+    signature_path = checkpoint_signature_path(checkpoint_path)
+    temporary_path = signature_path.with_suffix(signature_path.suffix + ".tmp")
+    temporary_path.write_text(checkpoint_digest(checkpoint_path, key), encoding="ascii")
+    temporary_path.replace(signature_path)
+
+
+def verify_checkpoint(checkpoint_path, key):
+    signature_path = checkpoint_signature_path(checkpoint_path)
+    try:
+        expected = signature_path.read_text(encoding="ascii").strip()
+        actual = checkpoint_digest(checkpoint_path, key)
+    except OSError as error:
+        raise RuntimeError("The persisted model checkpoint is unsigned or unavailable.") from error
+    if not hmac.compare_digest(actual, expected):
+        raise RuntimeError("The persisted model checkpoint signature is invalid.")
+
+
+def protect_joblib_checkpoint(joblib_module, key):
+    original_load = joblib_module.load
+    original_dump = joblib_module.dump
+
+    def protected_load(filename, *args, **kwargs):
+        if Path(os.fspath(filename)).name == CHECKPOINT_FILENAME:
+            verify_checkpoint(filename, key)
+        return original_load(filename, *args, **kwargs)
+
+    def signed_dump(value, filename, *args, **kwargs):
+        result = original_dump(value, filename, *args, **kwargs)
+        if Path(os.fspath(filename)).name == CHECKPOINT_FILENAME:
+            sign_checkpoint(filename, key)
+        return result
+
+    joblib_module.load = protected_load
+    joblib_module.dump = signed_dump
 
 
 def json_safe(value):
@@ -108,6 +172,7 @@ def clean_engine_cell(source: str, cell_number: int) -> str:
 def execute_engine(cells):
     os.chdir(ROOT)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    protect_joblib_checkpoint(joblib, checkpoint_hmac_key())
     environment = globals()
     for index in range(3):
         code = clean_engine_cell(cells[index], index + 1)
@@ -317,6 +382,7 @@ def main():
         for index, source in enumerate(cells):
             compile(clean_engine_cell(source, index + 1), f"{NOTEBOOK.name}:cell-{index + 1}", "exec")
         return
+    checkpoint_hmac_key()
     purged = purge_saved_live_log(cells)
     if purged:
         print(f"Purged {purged} corrupted out-of-bounds prediction rows before model training.")

@@ -1,10 +1,13 @@
 import ast
+import hashlib
+import hmac
 import json
 import sys
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -84,6 +87,7 @@ class PipelineExportTests(unittest.TestCase):
             patch.object(runner, "datetime", WeekdayDateTime),
             patch.object(runner, "read_notebook_cells", return_value=["cell1", "cell2", "cell3"]),
             patch.object(runner, "purge_saved_live_log", side_effect=lambda cells: events.append("purge") or 0),
+            patch.object(runner, "checkpoint_hmac_key", return_value=b"x" * 32),
             patch.object(runner, "execute_engine", side_effect=lambda cells: events.append("engine")),
             patch.object(runner, "save_payload", side_effect=lambda: {
                 "model_version": "fixture",
@@ -95,6 +99,48 @@ class PipelineExportTests(unittest.TestCase):
             runner.main()
 
         self.assertEqual(events, ["purge", "engine"])
+
+    def test_checkpoint_signature_blocks_tampered_pickle_before_load(self):
+        key = b"unit-test-checkpoint-hmac-key-32-bytes"
+        checkpoint = runner.DATA_DIR / runner.CHECKPOINT_FILENAME
+        checkpoint.write_bytes(b"trusted checkpoint bytes")
+        runner.sign_checkpoint(checkpoint, key)
+        runner.verify_checkpoint(checkpoint, key)
+
+        calls = []
+        joblib = SimpleNamespace(
+            load=lambda *args, **kwargs: calls.append("load"),
+            dump=lambda *args, **kwargs: calls.append("dump") or [str(checkpoint)],
+        )
+        runner.protect_joblib_checkpoint(joblib, key)
+        joblib.load(checkpoint)
+        self.assertEqual(calls, ["load"])
+
+        checkpoint.write_bytes(b"tampered checkpoint bytes")
+        with self.assertRaisesRegex(RuntimeError, "signature is invalid"):
+            joblib.load(checkpoint)
+        self.assertEqual(calls, ["load"])
+
+    def test_checkpoint_hmac_key_must_be_configured(self):
+        with patch.dict(runner.os.environ, {"CHECKPOINT_HMAC_KEY": "too-short"}, clear=False):
+            with self.assertRaisesRegex(RuntimeError, "at least 32 characters"):
+                runner.checkpoint_hmac_key()
+
+    def test_joblib_checkpoint_dump_writes_hmac_sidecar(self):
+        key = b"unit-test-checkpoint-hmac-key-32-bytes"
+        checkpoint = runner.DATA_DIR / runner.CHECKPOINT_FILENAME
+        joblib = SimpleNamespace(
+            load=lambda *args, **kwargs: None,
+            dump=lambda value, path, *args, **kwargs: (
+                Path(path).write_bytes(value) and [str(path)]
+            ),
+        )
+        runner.protect_joblib_checkpoint(joblib, key)
+
+        joblib.dump(b"serialized fixture", checkpoint)
+
+        expected = hmac.new(key, b"serialized fixture", hashlib.sha256).hexdigest()
+        self.assertEqual(runner.checkpoint_signature_path(checkpoint).read_text(), expected)
 
     def test_payload_exports_nonempty_reports_and_macro_summary(self):
         events = []
