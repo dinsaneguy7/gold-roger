@@ -1,0 +1,100 @@
+name: Scheduled gold predictor
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_full_rebuild:
+        description: Rebuild walk-forward history from the beginning
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: predictor-data-store
+  cancel-in-progress: false
+
+jobs:
+  update-data:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce Saturday NPT market lockout
+        id: market-guard
+        shell: bash
+        run: |
+          NPT_DOW=$(TZ='Asia/Kathmandu' date +%u)
+          if [ "$NPT_DOW" = "6" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Saturday in Nepal: skipping the predictor run."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout application source
+        if: steps.market-guard.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Restore persisted data branch
+        if: steps.market-guard.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set +e
+          git ls-remote --exit-code --heads origin refs/heads/data-store >/dev/null
+          branch_status=$?
+          set -e
+          if [ "$branch_status" -eq 0 ]; then
+            git fetch origin refs/heads/data-store:refs/remotes/origin/data-store
+            git archive refs/remotes/origin/data-store data | tar -x
+          elif [ "$branch_status" -eq 2 ]; then
+            mkdir -p data
+          else
+            echo "Could not determine whether origin/data-store exists (git ls-remote exit $branch_status)." >&2
+            exit "$branch_status"
+          fi
+
+      - name: Set up Python
+        if: steps.market-guard.outputs.skip != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install runtime dependencies
+        if: steps.market-guard.outputs.skip != 'true'
+        run: python -m pip install --require-hashes -r requirements.txt
+
+      - name: Run headless predictor
+        if: steps.market-guard.outputs.skip != 'true'
+        env:
+          FORCE_FULL_REBUILD: ${{ inputs.force_full_rebuild || 'false' }}
+          CHECKPOINT_HMAC_KEY: ${{ secrets.CHECKPOINT_HMAC_KEY }}
+        run: python scripts/run_pipeline.py
+
+      - name: Publish data-store snapshot
+        if: steps.market-guard.outputs.skip != 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          mkdir -p /tmp/data-branch/data
+          cp -a ./data/. /tmp/data-branch/data/
+          cd /tmp/data-branch
+          git init --initial-branch=data-store
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git add data
+          GIT_AUTHOR_DATE="$(TZ=Asia/Kathmandu date -R)" \
+          GIT_COMMITTER_DATE="$(TZ=Asia/Kathmandu date -R)" \
+            git commit -m "Update predictor data ($(TZ=Asia/Kathmandu date '+%Y-%m-%d %H:%M NPT'))"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -c http.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push --force origin data-store
