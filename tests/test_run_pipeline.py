@@ -1,0 +1,192 @@
+import ast
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+import scripts.run_pipeline as runner
+
+
+class PipelineExportTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.original_data_dir = runner.DATA_DIR
+        self.original_payload_path = runner.PAYLOAD_PATH
+        runner.DATA_DIR = Path(self.temp_dir.name)
+        runner.PAYLOAD_PATH = runner.DATA_DIR / "dashboard_payload.json"
+
+        self.global_names = (
+            "now_npt", "purge_corrupted_10m_log_rows", "run_live_prediction",
+            "grade_live_10m_logs", "build_reports_and_clusters", "best_wf",
+            "macro_summary", "feat_df", "best_metrics", "usd_model_bundle",
+            "model_bundle", "format_npr", "mode_tag",
+        )
+        self.missing = object()
+        self.original_globals = {
+            name: runner.__dict__.get(name, self.missing) for name in self.global_names
+        }
+        self.addCleanup(self.restore_runner_state)
+
+    def restore_runner_state(self):
+        runner.DATA_DIR = self.original_data_dir
+        runner.PAYLOAD_PATH = self.original_payload_path
+        for name, value in self.original_globals.items():
+            if value is self.missing:
+                runner.__dict__.pop(name, None)
+            else:
+                runner.__dict__[name] = value
+
+    def test_purge_saved_live_log_uses_notebook_bounds(self):
+        cells = runner.read_notebook_cells()
+        cell = ast.parse(runner.clean_engine_cell(cells[1], 2))
+        assignment = next(
+            node for node in cell.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "LIVE_10M_COLS"
+                    for target in node.targets)
+        )
+        columns = ast.literal_eval(assignment.value)
+        valid = dict.fromkeys(columns, None)
+        valid.update({
+            "global_xau_usd": 2500,
+            "usd_inr_live": 83,
+            "dxy_live": 102,
+            "india_gold_live": 55,
+            "china_gold_live": 10,
+            "fuel_crude_live": 75,
+            "predicted_nepal_tola": 150000,
+        })
+        invalid = dict(valid, china_gold_live=100)
+        log_path = runner.DATA_DIR / "08_live_10min_predictions_master_log.csv"
+        pd.DataFrame([valid, invalid], columns=columns).to_csv(log_path, index=False)
+
+        self.assertEqual(runner.purge_saved_live_log(cells), 1)
+        cleaned = pd.read_csv(log_path)
+        self.assertEqual(len(cleaned), 1)
+        self.assertEqual(cleaned.iloc[0]["china_gold_live"], 10)
+
+    def test_main_purges_persisted_log_before_engine_execution(self):
+        events = []
+
+        class WeekdayDateTime:
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 1, tzinfo=tz)
+
+        with (
+            patch.object(runner, "datetime", WeekdayDateTime),
+            patch.object(runner, "read_notebook_cells", return_value=["cell1", "cell2", "cell3"]),
+            patch.object(runner, "purge_saved_live_log", side_effect=lambda cells: events.append("purge") or 0),
+            patch.object(runner, "execute_engine", side_effect=lambda cells: events.append("engine")),
+            patch.object(runner, "save_payload", side_effect=lambda: {
+                "model_version": "fixture",
+                "trained_until": "2026-12-01",
+                "total_snapshots": 0,
+            }),
+            patch.object(sys, "argv", ["run_pipeline.py"]),
+        ):
+            runner.main()
+
+        self.assertEqual(events, ["purge", "engine"])
+
+    def test_payload_exports_nonempty_reports_and_macro_summary(self):
+        events = []
+        live_row = {
+            "logged_at_npt": "2026-12-01 10:00 AM NPT",
+            "target_fix_date": "2026-12-02",
+            "time_slot_10m": "10:00 AM",
+            "global_xau_usd": 2500,
+            "nrb_usd_current": 83,
+            "usd_predicted_next": 84,
+            "india_gold_live": 55,
+            "china_gold_live": 10,
+            "fuel_crude_live": 75,
+            "customs_pct": 15,
+            "cost_without_customs_npr": 130000,
+            "total_charges_npr": 1000,
+            "predicted_nepal_tola": 150000,
+            "ui_visibility": "PROBABILITY_ONLY",
+            "actual_nepal_tola": None,
+            "error_npr": None,
+            "is_correct": None,
+        }
+        live_frame = pd.DataFrame([live_row])
+        report_row = {
+            "date": "2026-01-01",
+            "w3_close": 2500,
+            "usd_sell": 135,
+            "customs_pct": 15,
+            "cost_without_customs_npr": 130000,
+            "total_charges_npr": 1000,
+            "sl_pred": 150000,
+            "actual_tola": 149000,
+            "sl_err": 1000,
+            "odds_favoring": "2:1",
+            "odds_unfavoring": "1:2",
+            "miss_reason": "Fixture",
+        }
+        pd.DataFrame([report_row]).to_csv(
+            runner.DATA_DIR / "09_report_correct_predictions.csv", index=False
+        )
+        pd.DataFrame([report_row]).to_csv(
+            runner.DATA_DIR / "10_report_wrong_predictions.csv", index=False
+        )
+        (runner.DATA_DIR / "12_model_versions_history.json").write_text("[]")
+
+        def predict(mode, save_to_drive):
+            events.append(f"predict:{mode}")
+            return {"mode": mode, "target_fix_date": "2026-12-02"}
+
+        def purge():
+            events.append("purge")
+            return 0
+
+        def grade():
+            events.append("grade")
+            return live_frame, {}, set(), {}
+
+        runner.now_npt = lambda: datetime(2026, 12, 1, tzinfo=ZoneInfo("Asia/Kathmandu"))
+        runner.purge_corrupted_10m_log_rows = purge
+        runner.run_live_prediction = predict
+        runner.grade_live_10m_logs = grade
+        runner.build_reports_and_clusters = lambda best_wf, live_df: pd.DataFrame([
+            {"source": "fixture", "cluster_dimension": "slot"}
+        ])
+        runner.best_wf = pd.DataFrame({"is_correct": [1], "sl_err": [100]})
+        runner.macro_summary = {"since_2024": {
+            "global_share_pct": 70,
+            "nonglobal_share_pct": 30,
+            "factors": [{"name": "Global gold", "share_pct": 70}],
+        }}
+        runner.feat_df = pd.DataFrame({"date": [pd.Timestamp("2026-12-01")]})
+        runner.best_metrics = {"sl_acc": 0.8, "sl_mae": 100}
+        runner.usd_model_bundle = {
+            "wf_usd_mae": 0.1, "wf_usd_dir_acc": 0.9,
+        }
+        runner.model_bundle = {
+            "version": "fixture", "strategy": "fixture", "recent_vol_1h": 0.002,
+        }
+        runner.format_npr = lambda value, signed=False: (
+            f"Rs {int(value)}" if pd.notna(value) else "—"
+        )
+
+        runner.save_payload()
+
+        payload = json.loads(runner.PAYLOAD_PATH.read_text())
+        self.assertEqual(payload["live_table"][0]["Pred Nepal Price"], "Rs 150000")
+        self.assertEqual(len(payload["reports"]["correct_predictions"]), 1)
+        self.assertEqual(
+            payload["macro_attribution"]["since_2024"]["global_share_pct"], 70
+        )
+        self.assertLess(events.index("purge"), events.index("grade"))
+
+
+if __name__ == "__main__":
+    unittest.main()

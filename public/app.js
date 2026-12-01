@@ -249,7 +249,9 @@ function renderPast() {
 }
 
 function renderSnapshotDetail(row) {
-  const hidden = row.ui_visibility === "PROBABILITY_ONLY" && nptHour() >= 12 && nptHour() < 15;
+  const hidden = row.ui_visibility === "PROBABILITY_ONLY"
+    && nptHour() >= 12 && nptHour() < 15
+    && row.target_fix_date === nextMarketDate();
   const price = (value) => hidden ? "Unlocks at 3:00 PM NPT" : formatNpr(value);
   return `<article class="card"><span class="eyebrow">Snapshot calculation · ${esc(row.logged_at_npt)}</span><div class="breakdown-grid" style="padding:12px 0 0">
     ${breakdownCard("1. Live Measured Parameters", [
@@ -308,6 +310,14 @@ function renderClusters() {
 
 function renderAll() {
   if (!state.payload) return;
+  if (state.mode === "auto") {
+    const targetDate = state.payload.predictions?.auto_mode?.target_fix_date;
+    if (targetDate) {
+      state.mode = targetDate === nptDateKey() ? "today" : "tomorrow";
+      byId("mode-today").classList.toggle("selected", state.mode === "today");
+      byId("mode-tomorrow").classList.toggle("selected", state.mode === "tomorrow");
+    }
+  }
   clearNotice();
   renderStatus(state.payload);
   renderForecast();
@@ -317,26 +327,31 @@ function renderAll() {
   setConnection("Live data connected", "online");
 }
 
+let latestSyncRequest = 0;
 async function syncData() {
+  const requestId = ++latestSyncRequest;
   const button = byId("sync-button");
   button.disabled = true;
   setConnection("Syncing data", "");
   try {
     const response = await fetch(`${DATA_URL}?t=${Date.now()}`, { cache: "no-store" });
+    if (requestId !== latestSyncRequest) return;
     if (response.status === 404) {
       throw new Error("Dashboard data has not been published yet. Trigger Actions → Run workflow once in the repository to create the first snapshot.");
     }
     if (!response.ok) throw new Error(`Dashboard data request failed (${response.status}).`);
     const payload = await response.json();
+    if (requestId !== latestSyncRequest) return;
     if (!payload || !payload.status || !payload.predictions) throw new Error("Dashboard data was incomplete; the last available view has been retained.");
     state.payload = payload;
     renderAll();
   } catch (error) {
+    if (requestId !== latestSyncRequest) return;
     setConnection("Data unavailable", "error");
     showNotice(error.message || "Unable to load the latest market data.", true);
     if (!state.payload) byId("live-prediction").innerHTML = `<div class="empty-state">${esc(error.message || "Dashboard data is not available yet.")}</div>`;
   } finally {
-    button.disabled = false;
+    if (requestId === latestSyncRequest) button.disabled = false;
   }
 }
 

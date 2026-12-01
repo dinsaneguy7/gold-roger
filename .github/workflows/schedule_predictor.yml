@@ -40,16 +40,24 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Restore persisted data branch
         if: steps.market-guard.outputs.skip != 'true'
         shell: bash
         run: |
-          git fetch origin data-store || true
-          if git show-ref --verify --quiet refs/remotes/origin/data-store; then
-            git archive origin/data-store data | tar -x
-          else
+          set +e
+          git ls-remote --exit-code --heads origin refs/heads/data-store >/dev/null
+          branch_status=$?
+          set -e
+          if [ "$branch_status" -eq 0 ]; then
+            git fetch origin refs/heads/data-store:refs/remotes/origin/data-store
+            git archive refs/remotes/origin/data-store data | tar -x
+          elif [ "$branch_status" -eq 2 ]; then
             mkdir -p data
+          else
+            echo "Could not determine whether origin/data-store exists (git ls-remote exit $branch_status)." >&2
+            exit "$branch_status"
           fi
 
       - name: Set up Python

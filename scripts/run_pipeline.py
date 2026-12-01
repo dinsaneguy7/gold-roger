@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -113,7 +115,44 @@ def execute_engine(cells):
         exec(code, environment, environment)
 
 
-def format_live_rows(frame):
+def purge_saved_live_log(cells):
+    log_path = DATA_DIR / "08_live_10min_predictions_master_log.csv"
+    if not log_path.is_file():
+        return 0
+
+    def notebook_literal(cell_number, variable):
+        module = ast.parse(clean_engine_cell(cells[cell_number - 1], cell_number))
+        for node in module.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == variable
+                for target in node.targets
+            ):
+                return ast.literal_eval(node.value)
+        raise RuntimeError(f"Could not find notebook constant {variable}.")
+
+    cell3 = ast.parse(clean_engine_cell(cells[2], 3))
+    purge_function = next(
+        (node for node in cell3.body if isinstance(node, ast.FunctionDef)
+         and node.name == "purge_corrupted_10m_log_rows"),
+        None,
+    )
+    if purge_function is None:
+        raise RuntimeError("Could not find the notebook's live-log purge function.")
+
+    purge_environment = {
+        "os": os,
+        "pd": pd,
+        "PATHS": {"live_10m_log": str(log_path)},
+        "LIVE_10M_COLS": notebook_literal(2, "LIVE_10M_COLS"),
+        "SANITY_BOUNDS": notebook_literal(3, "SANITY_BOUNDS"),
+        "LOG_WRITE_LOCK": threading.Lock(),
+    }
+    module = ast.Module(body=[purge_function], type_ignores=[])
+    exec(compile(module, f"{NOTEBOOK.name}:live-log-purge", "exec"), purge_environment)
+    return purge_environment["purge_corrupted_10m_log_rows"]()
+
+
+def format_live_rows(frame, format_npr):
     rows = []
     if frame.empty:
         return rows
@@ -131,24 +170,21 @@ def format_live_rows(frame):
                 if pd.notna(row.get("india_gold_live")) else "—"
             ),
             LIVE_COLUMNS[5]: f"{float(row['customs_pct']):.0f}%" if pd.notna(row.get("customs_pct")) else "—",
-            LIVE_COLUMNS[6]: environment["format_npr"](row.get("cost_without_customs_npr")),
+            LIVE_COLUMNS[6]: format_npr(row.get("cost_without_customs_npr")),
             LIVE_COLUMNS[7]: (
-                "+" + environment["format_npr"](row.get("total_charges_npr"))
+                "+" + format_npr(row.get("total_charges_npr"))
                 if pd.notna(row.get("total_charges_npr")) else "—"
             ),
-            LIVE_COLUMNS[8]: (
-                "Unlocks 3 PM" if row.get("ui_visibility") == "PROBABILITY_ONLY"
-                else environment["format_npr"](row.get("predicted_nepal_tola"))
-            ),
+            LIVE_COLUMNS[8]: format_npr(row.get("predicted_nepal_tola")),
             LIVE_COLUMNS[9]: f"{row.get('odds_favoring', '—')} / {row.get('odds_unfavoring', '—')}",
-            LIVE_COLUMNS[10]: environment["format_npr"](actual) if pd.notna(actual) else "Pending",
-            LIVE_COLUMNS[11]: environment["format_npr"](error, True) if pd.notna(error) else "—",
+            LIVE_COLUMNS[10]: format_npr(actual) if pd.notna(actual) else "Pending",
+            LIVE_COLUMNS[11]: format_npr(error, True) if pd.notna(error) else "—",
             LIVE_COLUMNS[12]: "✓ Correct" if correct == 1 else ("✕ Wrong" if correct == 0 else "Pending"),
         })
     return rows
 
 
-def format_audit_rows(frame):
+def format_audit_rows(frame, format_npr):
     rows = []
     if frame.empty:
         return rows
@@ -158,14 +194,14 @@ def format_audit_rows(frame):
             AUDIT_COLUMNS[1]: f"${float(row['w3_close']):,.1f}" if pd.notna(row.get("w3_close")) else "—",
             AUDIT_COLUMNS[2]: f"{float(row['usd_sell']):.2f}" if pd.notna(row.get("usd_sell")) else "—",
             AUDIT_COLUMNS[3]: f"{float(row['customs_pct']):.0f}%" if pd.notna(row.get("customs_pct")) else "—",
-            AUDIT_COLUMNS[4]: environment["format_npr"](row.get("cost_without_customs_npr")),
+            AUDIT_COLUMNS[4]: format_npr(row.get("cost_without_customs_npr")),
             AUDIT_COLUMNS[5]: (
-                "+" + environment["format_npr"](row.get("total_charges_npr"))
+                "+" + format_npr(row.get("total_charges_npr"))
                 if pd.notna(row.get("total_charges_npr")) else "—"
             ),
-            AUDIT_COLUMNS[6]: environment["format_npr"](row.get("sl_pred")),
-            AUDIT_COLUMNS[7]: environment["format_npr"](row.get("actual_tola")),
-            AUDIT_COLUMNS[8]: environment["format_npr"](row.get("sl_err"), True),
+            AUDIT_COLUMNS[6]: format_npr(row.get("sl_pred")),
+            AUDIT_COLUMNS[7]: format_npr(row.get("actual_tola")),
+            AUDIT_COLUMNS[8]: format_npr(row.get("sl_err"), True),
             AUDIT_COLUMNS[9]: f"{row.get('odds_favoring', '—')} / {row.get('odds_unfavoring', '—')}",
             AUDIT_COLUMNS[10]: row.get("miss_reason"),
         })
@@ -177,12 +213,12 @@ def save_payload():
     if env.get("now_npt")().weekday() == 5:
         raise RuntimeError("Saturday NPT lockout: pipeline execution is disabled.")
 
-    purged = env["purge_corrupted_10m_log_rows"]()
-    if purged:
-        print(f"Purged {purged} corrupted out-of-bounds prediction rows.")
     live_auto = env["run_live_prediction"](mode="auto", save_to_drive=True)
     live_today = env["run_live_prediction"](mode="today", save_to_drive=False)
     live_tomorrow = env["run_live_prediction"](mode="tomorrow", save_to_drive=False)
+    purged = env["purge_corrupted_10m_log_rows"]()
+    if purged:
+        print(f"Purged {purged} corrupted out-of-bounds prediction rows.")
     live_df, live_stats, live_miss_dates, slot_calibration = env["grade_live_10m_logs"]()
     env["live_10m_df"] = live_df
     env["live_10m_stats"] = live_stats
@@ -234,10 +270,10 @@ def save_payload():
             "tomorrow": json_safe(live_tomorrow),
         },
         "live_snapshots": json_safe(live_df.to_dict(orient="records")),
-        "live_table": format_live_rows(live_df),
+        "live_table": format_live_rows(live_df, env["format_npr"]),
         "reports": {
-            "wrong_predictions": format_audit_rows(wrong),
-            "correct_predictions": format_audit_rows(correct),
+            "wrong_predictions": format_audit_rows(wrong, env["format_npr"]),
+            "correct_predictions": format_audit_rows(correct, env["format_npr"]),
             "live_graded": live_archive,
             "summary": {
                 "correct_calls": int((env["best_wf"]["is_correct"] == 1).sum()),
@@ -250,7 +286,7 @@ def save_payload():
             },
         },
         "clusters": json_safe(cluster_df.to_dict(orient="records")),
-        "macro_attribution": json_safe(macro),
+        "macro_attribution": {"since_2024": json_safe(macro)},
         "walk_forward_audit": json_safe(env["best_wf"].to_dict(orient="records")),
         "report_columns": {
             "live": LIVE_COLUMNS,
@@ -281,6 +317,9 @@ def main():
         for index, source in enumerate(cells):
             compile(clean_engine_cell(source, index + 1), f"{NOTEBOOK.name}:cell-{index + 1}", "exec")
         return
+    purged = purge_saved_live_log(cells)
+    if purged:
+        print(f"Purged {purged} corrupted out-of-bounds prediction rows before model training.")
     execute_engine(cells)
     status = save_payload()
     print(
