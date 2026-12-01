@@ -156,6 +156,47 @@ def clean_engine_cell(source: str, cell_number: int) -> str:
         clean_lines.append(line)
     source = "\n".join(clean_lines) + "\n"
 
+    if cell_number == 1:
+        macro_frame = """    df_m = pd.DataFrame(series_map).sort_index()
+    df_m.index.name = "date"
+    df_m = df_m.reset_index()"""
+        guarded_macro_frame = """    df_m = pd.DataFrame(series_map).sort_index()
+    if df_m.empty:
+        macro_path = PATHS["macro_daily"]
+        if os.path.exists(macro_path):
+            cached = pd.read_csv(macro_path)
+            if "date" in cached.columns:
+                cached["date"] = pd.to_datetime(cached["date"], errors="coerce")
+                cached = cached.dropna(subset=["date"]).sort_values("date")
+                if not cached.empty:
+                    print("Yahoo Finance returned no macro data; retaining cached history.")
+                    return cached.reset_index(drop=True)
+        raise RuntimeError(
+            "Yahoo Finance returned no macro history and no valid cache exists; "
+            "the request may be rate limited. Retry after the rate limit clears."
+        )
+    df_m.index.name = "date"
+    df_m = df_m.reset_index()"""
+        if macro_frame not in source:
+            raise RuntimeError("Could not locate the notebook's macro data frame boundary.")
+        source = source.replace(macro_frame, guarded_macro_frame, 1)
+
+        macro_write = """    df_m.assign(date=df_m["date"].dt.strftime("%Y-%m-%d")).to_csv(PATHS["macro_daily"], index=False)"""
+        guarded_macro_write = """    macro_path = PATHS["macro_daily"]
+    if os.path.exists(macro_path):
+        cached = pd.read_csv(macro_path)
+        if "date" in cached.columns:
+            cached["date"] = pd.to_datetime(cached["date"], errors="coerce")
+            cached = cached.dropna(subset=["date"]).drop_duplicates("date", keep="last")
+            if not cached.empty:
+                cached = cached.set_index("date")
+                fresh = df_m.dropna(subset=["date"]).drop_duplicates("date", keep="last").set_index("date")
+                df_m = fresh.combine_first(cached).reset_index().sort_values("date").reset_index(drop=True)
+    df_m.assign(date=df_m["date"].dt.strftime("%Y-%m-%d")).to_csv(macro_path, index=False)"""
+        if macro_write not in source:
+            raise RuntimeError("Could not locate the notebook's macro cache write.")
+        source = source.replace(macro_write, guarded_macro_write, 1)
+
     if cell_number == 2:
         source = source.replace(
             "FORCE_FULL_REBUILD = False",

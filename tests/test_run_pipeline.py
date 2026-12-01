@@ -1,7 +1,9 @@
 import ast
+import datetime as datetime_module
 import hashlib
 import hmac
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -12,6 +14,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import numpy as np
 
 import scripts.run_pipeline as runner
 
@@ -45,6 +48,82 @@ class PipelineExportTests(unittest.TestCase):
                 runner.__dict__.pop(name, None)
             else:
                 runner.__dict__[name] = value
+
+    def macro_sync_function(self, downloader):
+        source = runner.clean_engine_cell(runner.read_notebook_cells()[0], 1)
+        module = ast.parse(source)
+        function = next(
+            node for node in module.body
+            if isinstance(node, ast.FunctionDef) and node.name == "sync_macro_drivers"
+        )
+        environment = {
+            "pd": pd,
+            "np": np,
+            "os": os,
+            "datetime": datetime_module,
+            "REGIME_START_DATE": datetime_module.date(2023, 5, 29),
+            "now_npt": lambda: datetime_module.datetime(2026, 12, 1),
+            "PATHS": {"macro_daily": str(runner.DATA_DIR / "03_macro_drivers_daily.csv")},
+            "yf": SimpleNamespace(download=downloader),
+            "_flatten_yf": lambda frame: frame,
+        }
+        exec(compile(ast.Module(body=[function], type_ignores=[]), "macro-sync-test", "exec"), environment)
+        return environment["sync_macro_drivers"]
+
+    def test_macro_sync_keeps_cached_history_when_yahoo_is_rate_limited(self):
+        cache_path = runner.DATA_DIR / "03_macro_drivers_daily.csv"
+        pd.DataFrame([{
+            "date": "2026-01-01",
+            "comex_daily": 2500,
+            "india_gold": 55,
+            "china_gold": 10,
+            "fuel_crude": 75,
+            "dxy_index": 102,
+            "usd_inr": 83,
+        }]).to_csv(cache_path, index=False)
+
+        def rate_limited(*args, **kwargs):
+            raise RuntimeError("429 Too Many Requests")
+
+        result = self.macro_sync_function(rate_limited)()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result.iloc[0]["india_gold"], 55)
+
+    def test_macro_sync_fails_clearly_without_data_or_cache(self):
+        def rate_limited(*args, **kwargs):
+            raise RuntimeError("429 Too Many Requests")
+
+        with self.assertRaisesRegex(RuntimeError, "no macro history and no valid cache"):
+            self.macro_sync_function(rate_limited)()
+
+    def test_partial_macro_refresh_preserves_cached_driver_values(self):
+        cache_path = runner.DATA_DIR / "03_macro_drivers_daily.csv"
+        pd.DataFrame([{
+            "date": "2024-01-01",
+            "comex_daily": 2400,
+            "india_gold": 55,
+            "china_gold": 10,
+            "fuel_crude": 75,
+            "dxy_index": 102,
+            "usd_inr": 83,
+        }]).to_csv(cache_path, index=False)
+        dates = pd.date_range("2024-01-01", periods=50, freq="D")
+        comex = pd.DataFrame({
+            "Close": [2500.0] * len(dates),
+            "Low": [2490.0] * len(dates),
+            "High": [2510.0] * len(dates),
+        }, index=dates)
+
+        def download(ticker, **kwargs):
+            if ticker == "GC=F":
+                return comex
+            raise RuntimeError("429 Too Many Requests")
+
+        result = self.macro_sync_function(download)()
+        first_day = result.loc[result["date"] == pd.Timestamp("2024-01-01")].iloc[0]
+        self.assertEqual(first_day["comex_daily"], 2500)
+        self.assertEqual(first_day["india_gold"], 55)
+        self.assertTrue((runner.DATA_DIR / "03_macro_drivers_daily.csv").is_file())
 
     def test_purge_saved_live_log_uses_notebook_bounds(self):
         cells = runner.read_notebook_cells()
