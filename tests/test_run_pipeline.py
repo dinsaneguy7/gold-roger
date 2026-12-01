@@ -82,19 +82,38 @@ class PipelineExportTests(unittest.TestCase):
             "usd_inr": 83,
         }]).to_csv(cache_path, index=False)
 
-        def rate_limited(*args, **kwargs):
+        requests = []
+
+        def rate_limited(ticker, **kwargs):
+            requests.append(ticker)
             raise RuntimeError("429 Too Many Requests")
 
         result = self.macro_sync_function(rate_limited)()
         self.assertEqual(len(result), 1)
         self.assertEqual(result.iloc[0]["india_gold"], 55)
+        self.assertEqual(requests, ["GC=F"])
 
     def test_macro_sync_fails_clearly_without_data_or_cache(self):
-        def rate_limited(*args, **kwargs):
+        requests = []
+
+        def rate_limited(ticker, **kwargs):
+            requests.append(ticker)
             raise RuntimeError("429 Too Many Requests")
 
         with self.assertRaisesRegex(RuntimeError, "no macro history and no valid cache"):
             self.macro_sync_function(rate_limited)()
+        self.assertEqual(requests, ["GC=F"])
+
+    def test_macro_sync_stops_after_empty_comex_response(self):
+        requests = []
+
+        def empty_response(ticker, **kwargs):
+            requests.append(ticker)
+            return pd.DataFrame()
+
+        with self.assertRaisesRegex(RuntimeError, "no macro history and no valid cache"):
+            self.macro_sync_function(empty_response)()
+        self.assertEqual(requests, ["GC=F"])
 
     def test_partial_macro_refresh_preserves_cached_driver_values(self):
         cache_path = runner.DATA_DIR / "03_macro_drivers_daily.csv"

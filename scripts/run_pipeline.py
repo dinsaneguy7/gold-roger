@@ -181,6 +181,22 @@ def clean_engine_cell(source: str, cell_number: int) -> str:
             raise RuntimeError("Could not locate the notebook's macro data frame boundary.")
         source = source.replace(macro_frame, guarded_macro_frame, 1)
 
+        macro_loop_end = """            except Exception:
+                continue
+
+    df_m = pd.DataFrame(series_map).sort_index()"""
+        guarded_macro_loop_end = """            except Exception:
+                continue
+
+        if name == "comex_daily" and "comex_daily" not in series_map:
+            print("Yahoo Finance returned no COMEX history; skipping remaining macro requests.")
+            break
+
+    df_m = pd.DataFrame(series_map).sort_index()"""
+        if macro_loop_end not in source:
+            raise RuntimeError("Could not locate the notebook's macro fetch loop boundary.")
+        source = source.replace(macro_loop_end, guarded_macro_loop_end, 1)
+
         macro_write = """    df_m.assign(date=df_m["date"].dt.strftime("%Y-%m-%d")).to_csv(PATHS["macro_daily"], index=False)"""
         guarded_macro_write = """    macro_path = PATHS["macro_daily"]
     if os.path.exists(macro_path):
