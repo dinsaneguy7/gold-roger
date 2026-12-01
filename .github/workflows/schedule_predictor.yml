@@ -52,7 +52,16 @@ jobs:
           set -e
           if [ "$branch_status" -eq 0 ]; then
             git fetch origin refs/heads/data-store:refs/remotes/origin/data-store
-            git archive refs/remotes/origin/data-store data | tar -x
+            data_entry="$(git ls-tree refs/remotes/origin/data-store -- data)"
+            if [ -z "$data_entry" ]; then
+              echo "No persisted data directory exists yet; starting with empty data/."
+              mkdir -p data
+            elif [ "$(printf '%s\n' "$data_entry" | awk '{print $2}')" = "tree" ]; then
+              git archive refs/remotes/origin/data-store data | tar -x
+            else
+              echo "The data-store branch has a non-directory entry named data; refusing to overwrite it." >&2
+              exit 1
+            fi
           elif [ "$branch_status" -eq 2 ]; then
             mkdir -p data
           else
